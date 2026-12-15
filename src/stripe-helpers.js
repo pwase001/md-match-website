@@ -182,6 +182,47 @@ export async function createCollaborationInvoice(stripe, {
   customerId, physicianAccountId, totalAmountCents, platformFeeCents,
   paymentTermsDays, description, processingFeeCents, physicianPaidDirectly = false,
 }) {
+  // One collaboration is the one-line case of the many-line invoice below. Kept as
+  // its own signature because every existing caller and test speaks it, and because
+  // deriving the share from the pair the invoice is built out of -- rather than
+  // taking it as a number -- is the guard that stops it drifting from the invoice it
+  // belongs to.
+  const processing = processingFeeCents > 0 ? processingFeeCents : 0;
+  return createInvoiceForLines(stripe, {
+    customerId,
+    physicianAccountId,
+    physicianShareCents: physicianPaidDirectly ? 0 : totalAmountCents - platformFeeCents,
+    physicianPaidDirectly,
+    paymentTermsDays,
+    processingFeeCents: processing,
+    lines: [{ description, amount: totalAmountCents - processing }],
+  });
+}
+
+// Every invoice this app sends an NP, whether it carries one collaboration or
+// several. The single-collaboration wrapper above is the common case; the monthly
+// sweep calls this directly for a client who has opted into combined invoicing.
+//
+// The physician's share arrives as an explicit figure here because a combined
+// invoice has no single pair to subtract: it is the sum of each collaboration's own
+// share for the period, computed by the caller from each one's rate. Everything the
+// share protects -- it must be positive, and it must be a payable part of the
+// invoice -- is still asserted here, against the lines actually being billed.
+export async function createInvoiceForLines(stripe, {
+  customerId, physicianAccountId, physicianShareCents, physicianPaidDirectly = false,
+  paymentTermsDays, processingFeeCents, lines,
+}) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    throw new Error('createInvoiceForLines: an invoice needs at least one line');
+  }
+  for (const line of lines) {
+    if (!Number.isInteger(line.amount) || line.amount <= 0) {
+      throw new Error(`createInvoiceForLines: "${line.description}" is ${line.amount}, not a billable amount`);
+    }
+  }
+  const processing = processingFeeCents > 0 ? processingFeeCents : 0;
+  const totalAmountCents = lines.reduce((sum, l) => sum + l.amount, 0) + processing;
+
   const params = {
     customer: customerId,
     collection_method: 'send_invoice',
@@ -213,34 +254,37 @@ export async function createCollaborationInvoice(stripe, {
   // from the Destination Platform Fee column of the balance export instead.
   if (!physicianPaidDirectly) {
     if (!physicianAccountId) {
-      throw new Error('createCollaborationInvoice: no physician account to pay, and the collaboration is not marked as paying the physician directly');
+      throw new Error('createInvoiceForLines: no physician account to pay, and the collaboration is not marked as paying the physician directly');
     }
-    // Derived here rather than passed in, so it cannot drift from the two figures
-    // the invoice is actually built out of. In a promotional month the caller's
-    // totalAmountCents and platformFeeCents are the promotional pair, and this
-    // subtraction is exactly the promotional payout.
-    const physicianShareCents = totalAmountCents - platformFeeCents;
-    if (!(physicianShareCents > 0) || physicianShareCents > totalAmountCents) {
-      throw new Error(`createCollaborationInvoice: physician share of ${physicianShareCents} is not a payable part of ${totalAmountCents}`);
+    // Asserted against the lines actually being billed, so a share computed from
+    // stale or mismatched rates cannot go out attached to an invoice it does not
+    // belong to. In a promotional month this is exactly the promotional payout, or
+    // the sum of them where several collaborations share one invoice.
+    if (!Number.isInteger(physicianShareCents) || physicianShareCents <= 0
+      || physicianShareCents > totalAmountCents) {
+      throw new Error(`createInvoiceForLines: physician share of ${physicianShareCents} is not a payable part of ${totalAmountCents}`);
     }
     params.transfer_data = { destination: physicianAccountId, amount: physicianShareCents };
   }
 
   const invoice = await stripe.invoices.create(params);
 
-  // The client's share of Stripe's cut is already inside totalAmountCents. Naming
-  // it as its own line changes only what the invoice reads: the two items still sum
-  // to the same total, and transfer_data.amount is untouched, so the physician is
-  // paid the same figure either way.
-  const processing = processingFeeCents > 0 ? processingFeeCents : 0;
-
-  await stripe.invoiceItems.create({
-    customer: customerId,
-    invoice: invoice.id,
-    amount: totalAmountCents - processing,
-    currency: 'usd',
-    description,
-  });
+  // The client's share of Stripe's cut rides on top of the service lines as its own
+  // item, so it can be named rather than buried in a collaboration fee. The items
+  // still sum to the invoice total and transfer_data.amount is untouched, so the
+  // physician is paid the same figure however the lines are arranged.
+  //
+  // Sequential rather than parallel: the order they are created in is the order they
+  // read on the invoice, and the processing fee belongs last.
+  for (const line of lines) {
+    await stripe.invoiceItems.create({
+      customer: customerId,
+      invoice: invoice.id,
+      amount: line.amount,
+      currency: 'usd',
+      description: line.description,
+    });
+  }
 
   if (processing > 0) {
     await stripe.invoiceItems.create({

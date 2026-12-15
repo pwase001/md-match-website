@@ -1,0 +1,11 @@
+-- One monthly invoice per client instead of one per collaboration.
+--
+-- A practice with several providers under the same collaborating physician gets a
+-- separate invoice for each today, which is several ACH payments to make and
+-- several processing fees to carry. Opting in groups them into one.
+--
+-- Off by default and opted into per client, because combining is only ever safe
+-- under conditions the app has to check at billing time anyway -- same billing day,
+-- same connected account, no direct-pay row in the group. A client who has not
+-- asked for it bills exactly as before.
+ALTER TABLE clients ADD COLUMN combine_invoices INTEGER NOT NULL DEFAULT 0;

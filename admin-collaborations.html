@@ -300,6 +300,7 @@
   }
 
   let allClients = [], allPhysicians = [];
+  let clientById = new Map();
   // Catch-up payouts grouped by collaboration, so each row can show what has
   // already been settled on it without a request per row.
   let allCatchups = {};
@@ -426,6 +427,54 @@
     el.innerHTML = html;
   }
 
+  // Combined invoicing is a property of the client, not of this collaboration, so
+  // it shows on every row that client has and all of them read the one flag. Only
+  // offered where the client has more than one app-invoice collaboration, since
+  // there is nothing to combine otherwise.
+  function combineToggle(clientId) {
+    const client = clientById.get(clientId);
+    if (!client) return '';
+    const siblings = (window.__allCollaborations || [])
+      .filter(c => c.client_id === clientId && c.billing_mode === 'app_invoice');
+    const on = !!client.combine_invoices;
+    if (!on && siblings.length < 2) return '';
+    return `<div style="font-size:11px;margin-top:3px">`
+      + `<span class="badge ${on ? 'ready' : 'notready'}" style="font-size:10px">`
+      + `${on ? 'Combined invoice' : 'Separate invoices'}</span> `
+      + `<button class="btn btn-small" style="font-size:10px;padding:1px 6px"`
+      + ` onclick="toggleCombineInvoices(${clientId}, ${on ? 'false' : 'true'}, this)"`
+      + ` title="${on ? 'Bill each collaboration on its own invoice' : 'Bill this client\'s collaborations on one monthly invoice'}">`
+      + `${on ? 'separate' : 'combine'}</button></div>`;
+  }
+
+  async function toggleCombineInvoices(clientId, on, btn) {
+    const client = clientById.get(clientId);
+    const name = client ? client.full_name : `client ${clientId}`;
+    if (!confirm(on
+      ? `Bill ${name}'s collaborations on ONE monthly invoice?\n\n`
+        + `Collaborations are grouped only when they fall due the same day, pay the same\n`
+        + `physician account, share the same payment terms and none pays the physician\n`
+        + `directly. Anything that does not fit keeps its own invoice.\n\n`
+        + `Invoices already issued are not affected.`
+      : `Go back to one invoice per collaboration for ${name}?`)) return;
+
+    btn.disabled = true;
+    try {
+      const res = await fetch('/admin/api/clients/combine-invoices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ clientId, on }),
+      });
+      const data = await res.json();
+      if (!data.success) { alert(data.error || 'Could not change it'); btn.disabled = false; return; }
+      loadData();
+    } catch {
+      alert('Network error');
+      btn.disabled = false;
+    }
+  }
+
   async function loadBilling() {
     const el = document.getElementById('billingPanel');
     try {
@@ -449,6 +498,12 @@
             `${c.client_name} / ${c.physician_name} — ${money(c.total_amount_cents)}, due date ${c.next_invoice_date}`
           ).join('<br>')
         : `Nothing due today (${data.today}).`;
+      html += `<div style="margin-top:12px">`
+        + `<button class="btn btn-small" onclick="previewCombined(this)"`
+        + ` title="Show what the next run would invoice, grouped as it will bill, without creating anything">`
+        + `Preview combined invoices</button>`
+        + ` <input id="combinedPreviewDate" type="date" style="font-size:12px;padding:2px 4px">`
+        + `<div id="combinedPreview" style="margin-top:8px"></div></div>`;
       el.innerHTML = html;
       loadNudges();
     } catch {
@@ -504,6 +559,56 @@
     } catch {
       msg.className = 'msg err';
       msg.textContent = 'Network error';
+    }
+    btn.disabled = false;
+  }
+
+  // Read-only: shows the grouping and the figures without claiming a month or
+  // touching Stripe, so a run can be checked weeks before it fires.
+  async function previewCombined(btn) {
+    const out = document.getElementById('combinedPreview');
+    const date = (document.getElementById('combinedPreviewDate') || {}).value || '';
+    btn.disabled = true;
+    out.textContent = 'Checking…';
+    try {
+      const res = await fetch(`/admin/api/billing/combined-preview${date ? `?date=${date}` : ''}`,
+        { credentials: 'include' });
+      const data = await res.json();
+      if (!data.success) { out.textContent = data.error || 'Could not preview'; btn.disabled = false; return; }
+
+      let html = `<div style="opacity:.75">As of ${data.asOf}</div>`;
+      if (!data.combined.length) {
+        html += `<div style="margin-top:4px">No collaborations would be combined on this date.</div>`;
+      }
+      for (const g of data.combined) {
+        html += `<div style="margin-top:8px;padding:8px 10px;border-left:2px solid #0b3535;background:#f4f7f6">`
+          + `<b>${g.client}</b> — one invoice, due ${g.dueOn} (${g.period}), Net ${g.paymentTermsDays}, ACH only<br>`
+          + g.lines.map(l => `&nbsp;&nbsp;${l.description} — ${money(l.amount)}`
+              + `${l.promotional ? ' <span style="opacity:.7">(intro)</span>' : ''}`).join('<br>')
+          + `<br>&nbsp;&nbsp;Processing fee — ${money(g.processingFeeCents)}`
+          + `<br><b>&nbsp;&nbsp;Total ${money(g.totalCents)}</b>`
+          + `<br>&nbsp;&nbsp;Transfer to ${g.physician}: <b>${money(g.transferAmountCents)}</b>`
+          + ` <span style="opacity:.7">→ ${g.destination}</span>`
+          + (g.unverified.length
+              ? `<br><span style="color:#c0392b">Will NOT combine: stored totals do not rebuild `
+                + `under the house fee share (${g.unverified.map(u =>
+                    `#${u.collaborationId}: stored ${u.stored}, formula ${u.rebuilt}`).join('; ')}). `
+                + `These bill separately.</span>`
+              : '')
+          + `</div>`;
+      }
+      if (data.notes.length) {
+        html += `<div style="margin-top:8px;opacity:.8">Not combined:<br>`
+          + data.notes.map(n => `&nbsp;&nbsp;#${n.collaborationId} ${n.client} — ${n.reason}`).join('<br>')
+          + `</div>`;
+      }
+      if (data.separate.length) {
+        html += `<div style="margin-top:8px;opacity:.8">${data.separate.length} `
+          + `collaboration${data.separate.length > 1 ? 's' : ''} billing on their own.</div>`;
+      }
+      out.innerHTML = html;
+    } catch {
+      out.textContent = 'Network error';
     }
     btn.disabled = false;
   }
@@ -576,6 +681,8 @@
     const byName = (a, b) => String(a.full_name || '').trim()
       .localeCompare(String(b.full_name || '').trim(), undefined, { sensitivity: 'base' });
     allClients = [...data.clients].sort(byName);
+    clientById = new Map(data.clients.map(c => [c.id, c]));
+    window.__allCollaborations = data.collaborations;
     allPhysicians = [...data.physicians].sort(byName);
     allCatchups = {};
     for (const r of data.catchupPayouts || []) {
@@ -587,7 +694,7 @@
 
     const rows = data.collaborations.map(c => `
       <tr>
-        <td>${c.client_name}</td>
+        <td>${c.client_name}${combineToggle(c.client_id)}</td>
         <td>${c.physician_name}${c.physician_paid_directly ? `<div style="font-size:11px;opacity:.7">physician paid directly by practice</div>` : ''}</td>
         <td>${money(c.total_amount_cents)}</td>
         <td>${money(c.platform_fee_cents)}${c.processing_fee_cents > 0 ? `<div style="font-size:11px;opacity:.7">you keep ${money(c.platform_fee_cents - estimateStripeFeeCents(c.total_amount_cents))}<br>incl. ${money(c.processing_fee_cents)} processing</div>` : ''}</td>
@@ -880,11 +987,21 @@
 
     let voidOpenInvoices = false;
     if (open.length) {
-      const list = open.map((i) => `  • ${i.number} — ${money(i.amountCents)}${i.dueOn ? ` (due ${i.dueOn})` : ''}`).join('\n');
+      const list = open.map((i) => `  • ${i.number} — ${money(i.amountCents)}${i.dueOn ? ` (due ${i.dueOn})` : ''}`
+        + (i.sharedWith && i.sharedWith.length
+          ? ` — COMBINED, also bills collaboration ${i.sharedWith.join(', ')}`
+          : '')).join('\n');
+      // A combined invoice is listed but will not be cancelled whichever way this
+      // goes: cancelling it would cancel the other collaborations' month as well.
+      const shared = open.filter((i) => i.sharedWith && i.sharedWith.length);
       voidOpenInvoices = confirm(
         `This collaboration has ${open.length} unpaid invoice${open.length > 1 ? 's' : ''}:\n\n${list}\n\n`
         + 'OK — cancel them too (the service was never provided).\n'
         + 'Cancel — leave them payable (the month was worked and is still owed).\n\n'
+        + (shared.length
+          ? `The combined invoice${shared.length > 1 ? 's' : ''} above will be left payable either `
+            + 'way, because cancelling would also cancel the other collaborations billed on it.\n\n'
+          : '')
         + 'Either way, billing stops and no new invoices are created.');
     } else if (!confirm('Pause billing for this collaboration? No new invoices will be created until you resume it.')) {
       btn.disabled = false;
@@ -904,9 +1021,15 @@
         const notes = [];
         if (data.voided.length) notes.push(`cancelled ${data.voided.join(', ')}`);
         if (data.subscriptionCancelled) notes.push('stopped the Stripe subscription');
+        const sharedLeft = data.sharedNotVoided || [];
         alert(`Billing paused${notes.length ? ` — ${notes.join(' and ')}` : ''}.`
           + (data.failedToVoid.length
             ? `\n\nSTILL OPEN and needs voiding by hand in Stripe: ${data.failedToVoid.join(', ')}`
+            : '')
+          + (sharedLeft.length
+            ? `\n\nLEFT PAYABLE because ${sharedLeft.length > 1 ? 'they are' : 'it is'} combined with `
+              + `another collaboration: ${sharedLeft.map((s) => `${s.number} (also collaboration ${s.collaborationIds.join(', ')})`).join(', ')}.`
+              + '\nCancelling it would cancel their month too. Replace it by hand if the amount needs to change.'
             : '')
           + '\n\nPress Resume on this row when they start seeing patients.');
         loadData();
