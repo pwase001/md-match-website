@@ -1263,6 +1263,64 @@ async function handleAdminApi(request, env, url) {
     return jsonResponse({ success: true, today, due, failed });
   }
 
+  // What the next run would invoice, grouped the way it will actually bill, without
+  // claiming a month or creating anything in Stripe. Takes a date so a run that has
+  // not arrived yet can be inspected -- the January combined invoice checked in
+  // December, which is the case this was built for.
+  if (url.pathname === '/admin/api/billing/combined-preview' && request.method === 'GET') {
+    const asOf = url.searchParams.get('date') || easternDateString(new Date());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) {
+      return jsonResponse({ success: false, error: `"${asOf}" is not a date in YYYY-MM-DD form` }, 400);
+    }
+    const due = await db.listCollaborationsDueForInvoice(env.DB, asOf);
+    const { units, notes } = groupDueCollaborations(due);
+
+    const combined = [];
+    const separate = [];
+    for (const unit of units) {
+      if (!unit.combined) {
+        for (const c of unit.collaborations) {
+          const rate = collaborationRateOn(c, c.next_invoice_date);
+          separate.push({
+            collaborationId: c.id, client: c.client_name, provider: c.provider_name,
+            physician: c.physician_name, dueOn: c.next_invoice_date,
+            period: c.next_invoice_date.slice(0, 7),
+            totalCents: rate.totalCents, promotional: rate.promotional,
+            physicianShareCents: c.physician_paid_directly ? 0 : rate.totalCents - rate.feeCents,
+          });
+        }
+        continue;
+      }
+      const first = unit.collaborations[0];
+      const plan = combinedInvoicePlan(unit.collaborations, first.next_invoice_date);
+      combined.push({
+        client: first.client_name, clientId: first.client_id,
+        customerId: first.stripe_customer_id,
+        physician: first.physician_name, destination: first.stripe_account_id,
+        dueOn: first.next_invoice_date, period: plan.period,
+        paymentTermsDays: first.payment_terms_days,
+        lines: plan.lines, servicesCents: plan.servicesCents,
+        processingFeeCents: plan.processingFeeCents, totalCents: plan.totalCents,
+        transferAmountCents: plan.physicianShareCents,
+        // Non-empty means this group will NOT combine: its members bill solo. Shown
+        // rather than hidden, because the figures are the reason.
+        unverified: plan.unverified,
+      });
+    }
+    return jsonResponse({ success: true, asOf, combined, separate, notes });
+  }
+
+  if (url.pathname === '/admin/api/clients/combine-invoices' && request.method === 'POST') {
+    const { clientId, on } = await request.json();
+    if (!clientId) return jsonResponse({ success: false, error: 'Missing clientId' }, 400);
+    const client = await db.getClient(env.DB, clientId);
+    if (!client) return jsonResponse({ success: false, error: 'Not found' }, 404);
+    await db.setClientCombineInvoices(env.DB, client.id, !!on);
+    return jsonResponse({
+      success: true, clientId: client.id, client: client.full_name, combineInvoices: !!on,
+    });
+  }
+
   // The drafts for anything falling due tomorrow, without claiming them, so the
   // panel can show what is coming and the button below can still send it.
   if (url.pathname === '/admin/api/nudges/preview' && request.method === 'GET') {
@@ -2337,6 +2395,137 @@ function collaborationRateOn(collaboration, invoiceDate) {
     };
 }
 
+// ---- Combined invoicing: one invoice per client instead of one per collaboration ----
+
+// The share of Stripe's cut the client carries. Every app-invoice collaboration in
+// the book is created with 0.5, and a combined invoice has to re-derive its total
+// from the summed figures, so the number has to be named somewhere. Rows are checked
+// against it before they are allowed to combine -- see combinedInvoicePlan.
+const HOUSE_CLIENT_FEE_SHARE = 0.5;
+
+// Why a collaboration cannot share an invoice with its client's others.
+//
+// Each of these is a condition the combined invoice could not express rather than a
+// preference. A direct-pay row carries no transfer at all, so it cannot ride on an
+// invoice whose single transfer_data pays a physician. A row with a different
+// connected account would need a second destination, and a Stripe invoice has one.
+// Different payment terms would give one invoice two due dates.
+function whyNotCombinable(c) {
+  if (!c.combine_invoices) return 'client has not opted into combined invoicing';
+  if (c.physician_paid_directly) return 'pays the physician directly, so it carries no transfer to share';
+  if (!c.stripe_customer_id) return 'client has no Stripe customer';
+  if (!c.stripe_account_id) return 'physician has no connected account';
+  return null;
+}
+
+// Splits the collaborations due today into the invoices they will become.
+//
+// Returns billing units: either one collaboration on its own, exactly as the sweep
+// has always billed it, or several that will share one invoice. Grouping is by
+// client, due date, connected account and payment terms together, because all four
+// have to match for one invoice to be able to say what the group means. A group that
+// comes out with one member in it is not a group -- it bills solo, so an opted-in
+// client with a single collaboration is billed precisely as before.
+//
+// notes carries the reason anything belonging to an opted-in client was left out, so
+// the preview can say why rather than silently showing fewer invoices than expected.
+function groupDueCollaborations(due) {
+  const units = [];
+  const notes = [];
+  const byKey = new Map();
+
+  for (const c of due) {
+    const reason = whyNotCombinable(c);
+    if (reason) {
+      // Only worth reporting for a client who asked for combining; for everyone
+      // else "has not opted in" is the entire story and not news.
+      if (c.combine_invoices) notes.push({ collaborationId: c.id, client: c.client_name, reason });
+      units.push({ combined: false, collaborations: [c] });
+      continue;
+    }
+    const key = [c.client_id, c.next_invoice_date, c.stripe_account_id, c.payment_terms_days].join('|');
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(c);
+  }
+
+  for (const members of byKey.values()) {
+    units.push({ combined: members.length > 1, collaborations: members });
+  }
+  return { units, notes };
+}
+
+// What one combined invoice will charge, before anything is created.
+//
+// Each collaboration keeps its own rate for the period -- its promotional pair while
+// its own promo_end_date is still ahead, the standard pair after -- so two providers
+// at different stages of their introductory periods sit on one invoice at different
+// amounts.
+//
+// The processing fee is computed once, on the combined figures, rather than by
+// adding up what each collaboration would have carried alone. Stripe's cut has two
+// per-charge parts: the flat Radar fee, and the ACH percentage's $5.00 cap. One
+// invoice is one charge, so both are incurred once. Summing per-collaboration fees
+// would bill the client for a second Radar fee and for ACH cost the cap means the
+// platform never pays -- $4.43 against the $3.99 actually due on a $725 group, with
+// the gap widening as the group grows. Computing it here keeps the promise the
+// gross-up encodes: the client carries HOUSE_CLIENT_FEE_SHARE of the real cut on the
+// real charge.
+//
+// unverified lists any row whose stored total does not rebuild from its own payout
+// and net fee under the house share. A row edited by hand to figures the formula
+// would not produce cannot be combined, because the combined total is computed from
+// that formula and would quietly contradict it; the caller bills those solo.
+function combinedInvoicePlan(members, invoiceDate) {
+  const period = invoiceDate.slice(0, 7);
+  const lines = [];
+  const unverified = [];
+  let servicesCents = 0;
+  let physicianShareCents = 0;
+  let netFeeCents = 0;
+
+  for (const c of members) {
+    const rate = collaborationRateOn(c, invoiceDate);
+    const services = rate.totalCents - rate.processingFeeCents;
+    const payout = rate.totalCents - rate.feeCents;
+    const netFee = rate.feeCents - rate.processingFeeCents;
+
+    const rebuilt = stripeHelpers.grossUpTotalCents(
+      payout, netFee, HOUSE_CLIENT_FEE_SHARE, 'app_invoice'
+    );
+    if (rebuilt !== rate.totalCents) {
+      unverified.push({ collaborationId: c.id, stored: rate.totalCents, rebuilt });
+    }
+
+    lines.push({
+      collaborationId: c.id,
+      // The provider is who the collaboration is for; the client is who pays, and on
+      // a combined invoice they are not the same, so the line has to name the
+      // provider or the client cannot tell the lines apart.
+      description: `${String(c.provider_name || '').trim() || c.client_name} collaboration fee, ${period}`,
+      amount: services,
+      promotional: rate.promotional,
+      physicianShareCents: payout,
+    });
+    servicesCents += services;
+    physicianShareCents += payout;
+    netFeeCents += netFee;
+  }
+
+  const totalCents = stripeHelpers.grossUpTotalCents(
+    physicianShareCents, netFeeCents, HOUSE_CLIENT_FEE_SHARE, 'app_invoice'
+  );
+
+  return {
+    period,
+    lines,
+    servicesCents,
+    processingFeeCents: totalCents - servicesCents,
+    totalCents,
+    physicianShareCents,
+    unverified,
+  };
+}
+
 // A physician's share of an arbitrary invoice amount, at the collaboration's own
 // ratio. Used where an invoice is not one of the standard monthly ones -- a
 // prorated or one-off amount -- so the split has to be derived rather than read
@@ -2363,7 +2552,146 @@ function physicianShareCents(collaboration, invoiceAmountCents, invoiceDate) {
 const PLATFORM_FEE_ONLY_DESCRIPTION =
   'MD-Match platform fee — Ohio collaboration (collaborating physician paid directly by your practice)';
 
-// Issues every invoice that is due, one collaboration at a time.
+// Whether this collaboration can be billed right now, or what is holding it up.
+//
+// Pulled out of the sweep because a combined invoice has to answer it for every
+// collaboration on it before any of them is claimed. Every condition here is one
+// that fixes itself once somebody acts, which is why the answer is a reason rather
+// than an exception.
+async function checkBillable(env, c, stripeOverride = null) {
+  const directPay = !!c.physician_paid_directly;
+
+  if (!c.stripe_customer_id || (!directPay && !c.stripe_account_id)) {
+    return !c.stripe_customer_id
+      ? 'client has no Stripe customer'
+      : 'physician has no connected account';
+  }
+
+  // The payout account has to be able to receive before the client is charged.
+  // Otherwise the invoice goes out as a destination charge Stripe will refuse, or
+  // -- worse, and this is what happened to Dr Albin in October -- it goes out
+  // bare, the client pays in full, and the physician's share sits with the
+  // platform with nothing recording the debt. Settling that afterwards needs a
+  // hand-made transfer against the original charge.
+  //
+  // Checked before the month is claimed, so the collaboration is simply picked up
+  // again tomorrow and bills itself the moment onboarding completes. The daily
+  // digest is what stops that silent retrying from going unnoticed.
+  if (!directPay) {
+    let canReceive = false;
+    try {
+      canReceive = await stripeHelpers.accountCanReceiveTransfers(
+        stripeOverride || stripeHelpers.getStripe(env), c.stripe_account_id
+      );
+    } catch (err) {
+      // Treated as blocked, not as permission to bill. An invoice issued on a
+      // failed status check is the exact failure this guard exists to prevent.
+      console.error(`Could not read payout status for ${c.stripe_account_id}:`, err?.message || err);
+    }
+    if (!canReceive) return 'physician payout account cannot receive transfers';
+  }
+  return null;
+}
+
+// Bills one client's collaborations as a single invoice.
+//
+// Returns the result entries for each collaboration on it, or null when the group
+// could not be billed together after all -- in which case the caller falls back to
+// billing each member on its own, which is always possible and never worse.
+//
+// Every member's month is claimed before Stripe is called, exactly as the solo path
+// does, and all of them are released again if any claim fails. Claiming N rows
+// cannot be atomic, and a month left claimed with no invoice behind it is a
+// collaboration that silently stops billing.
+async function billCombinedGroup(env, members, today, blocked, stripeOverride = null) {
+  const first = members[0];
+  const period = first.next_invoice_date.slice(0, 7);
+
+  // Grouping already required one client and one connected account, so this answer
+  // is the same for every member; asking once keeps it to one Stripe call.
+  const reason = await checkBillable(env, first, stripeOverride);
+  if (reason) {
+    for (const c of members) blocked.push({ collaboration: c, reason });
+    return members.map((c) => ({
+      collaborationId: c.id, period, client: c.client_name, physician: c.physician_name,
+      combined: true, blocked: reason, error: reason,
+    }));
+  }
+
+  const plan = combinedInvoicePlan(members, first.next_invoice_date);
+  if (plan.unverified.length) {
+    console.error(`Combined billing declined for client ${first.client_id} (${period}): `
+      + `stored totals do not rebuild under the house fee share: `
+      + JSON.stringify(plan.unverified));
+    return null;
+  }
+
+  const claimed = [];
+  for (const c of members) {
+    if (await db.claimInvoiceRun(env.DB, c.id, period)) {
+      claimed.push(c);
+      continue;
+    }
+    // Something in this group is already billed for the month -- billed solo
+    // earlier, most likely. Give back what was taken and let every member go
+    // through the solo path, where the claimed one skips itself and the rest bill.
+    for (const taken of claimed) await db.releaseInvoiceRun(env.DB, taken.id, period);
+    console.warn(`Combined billing for client ${first.client_id} (${period}) stood down: `
+      + `collaboration ${c.id} is already claimed`);
+    return null;
+  }
+
+  try {
+    const stripe = stripeOverride || stripeHelpers.getStripe(env);
+    const invoice = await stripeHelpers.createInvoiceForLines(stripe, {
+      customerId: first.stripe_customer_id,
+      physicianAccountId: first.stripe_account_id,
+      physicianShareCents: plan.physicianShareCents,
+      paymentTermsDays: first.payment_terms_days,
+      processingFeeCents: plan.processingFeeCents,
+      lines: plan.lines.map((l) => ({ description: l.description, amount: l.amount })),
+    });
+
+    // One invoice_runs row per collaboration, all naming the same invoice. The
+    // duplicate guard, Bill One-Off, Send Catch-Up Payout, Set Start Date and the
+    // compliance reminders all read these per collaboration and keep working.
+    for (const c of members) {
+      await db.recordInvoiceRunResult(env.DB, c.id, period, { invoiceId: invoice.id });
+      await db.setCollaborationBillingSchedule(env.DB, c.id, {
+        billingDay: c.billing_day,
+        nextInvoiceDate: stripeHelpers.nextMonthlyDate(c.next_invoice_date, c.billing_day),
+      });
+    }
+
+    return plan.lines.map((line) => {
+      const c = members.find((m) => m.id === line.collaborationId);
+      return {
+        collaborationId: c.id, period, client: c.client_name, physician: c.physician_name,
+        combined: true, combinedWith: members.filter((m) => m.id !== c.id).map((m) => m.id),
+        amount: line.amount, promotional: line.promotional,
+        invoiceId: invoice.id, number: invoice.number,
+        invoiceTotalCents: plan.totalCents,
+        processingFeeCents: plan.processingFeeCents,
+        transferAmountCents: plan.physicianShareCents,
+      };
+    });
+  } catch (err) {
+    const message = err?.message || String(err);
+    // Loud, because every month in the group stays claimed and none of them will
+    // bill again until somebody clears them.
+    console.error(`Combined billing FAILED for client ${first.client_id} (${period}):`, message);
+    for (const c of members) {
+      await db.recordInvoiceRunResult(env.DB, c.id, period, { error: message });
+    }
+    return members.map((c) => ({
+      collaborationId: c.id, period, client: c.client_name, physician: c.physician_name,
+      combined: true, error: message,
+    }));
+  }
+}
+
+// Issues every invoice that is due: one per collaboration, or one per client where
+// that client has opted into combined invoicing.
 //
 // The month is claimed in the database before Stripe is called, and the claim is
 // kept even when the call fails. The two failures are not symmetric: a missed
@@ -2375,7 +2703,13 @@ const PLATFORM_FEE_ONLY_DESCRIPTION =
 // Anything checkable is checked before the claim, so the recoverable failures --
 // a client with no customer record, a physician who never finished onboarding --
 // leave the month open to try again rather than burning it.
-async function runCollaborationBilling(env, today) {
+//
+// Combined groups are billed first and fall back to solo billing if they stand
+// down, so a collaboration is never left unbilled by the attempt to group it.
+//
+// stripeOverride is the seam the tests use; the scheduled handler and the Activate
+// button call this with two arguments and get the real client.
+async function runCollaborationBilling(env, today, stripeOverride = null) {
   const due = await db.listCollaborationsDueForInvoice(env.DB, today);
   const results = [];
   // Collaborations that could not be billed for a reason that will fix itself once
@@ -2383,7 +2717,23 @@ async function runCollaborationBilling(env, today) {
   // per collaboration.
   const blocked = [];
 
-  for (const c of due) {
+  const { units } = groupDueCollaborations(due);
+  const solo = [];
+  for (const unit of units) {
+    if (!unit.combined) {
+      solo.push(...unit.collaborations);
+      continue;
+    }
+    const entries = await billCombinedGroup(env, unit.collaborations, today, blocked, stripeOverride);
+    // null means the group stood down; its members bill on their own instead.
+    if (entries) results.push(...entries);
+    else solo.push(...unit.collaborations);
+  }
+  solo.sort((a, b) => (a.next_invoice_date === b.next_invoice_date
+    ? a.id - b.id
+    : a.next_invoice_date < b.next_invoice_date ? -1 : 1));
+
+  for (const c of solo) {
     const period = c.next_invoice_date.slice(0, 7);
     const rate = collaborationRateOn(c, c.next_invoice_date);
     const entry = {
@@ -2397,46 +2747,14 @@ async function runCollaborationBilling(env, today) {
     const directPay = !!c.physician_paid_directly;
     entry.physicianPaidDirectly = directPay;
 
-    if (!c.stripe_customer_id || (!directPay && !c.stripe_account_id)) {
-      entry.blocked = !c.stripe_customer_id
-        ? 'client has no Stripe customer'
-        : 'physician has no connected account';
-      entry.error = entry.blocked;
-      console.error(`Billing skipped for collaboration ${c.id} (${period}): ${entry.blocked}`);
-      blocked.push({ collaboration: c, reason: entry.blocked });
+    const blockedReason = await checkBillable(env, c, stripeOverride);
+    if (blockedReason) {
+      entry.blocked = blockedReason;
+      entry.error = blockedReason;
+      console.error(`Billing skipped for collaboration ${c.id} (${period}): ${blockedReason}`);
+      blocked.push({ collaboration: c, reason: blockedReason });
       results.push(entry);
       continue;
-    }
-
-    // The payout account has to be able to receive before the client is charged.
-    // Otherwise the invoice goes out as a destination charge Stripe will refuse, or
-    // -- worse, and this is what happened to Dr Albin in October -- it goes out
-    // bare, the client pays in full, and the physician's share sits with the
-    // platform with nothing recording the debt. Settling that afterwards needs a
-    // hand-made transfer against the original charge.
-    //
-    // Checked before the month is claimed, so the collaboration is simply picked up
-    // again tomorrow and bills itself the moment onboarding completes. The daily
-    // digest is what stops that silent retrying from going unnoticed.
-    if (!directPay) {
-      let canReceive = false;
-      try {
-        canReceive = await stripeHelpers.accountCanReceiveTransfers(
-          stripeHelpers.getStripe(env), c.stripe_account_id
-        );
-      } catch (err) {
-        // Treated as blocked, not as permission to bill. An invoice issued on a
-        // failed status check is the exact failure this guard exists to prevent.
-        console.error(`Could not read payout status for ${c.stripe_account_id}:`, err?.message || err);
-      }
-      if (!canReceive) {
-        entry.blocked = 'physician payout account cannot receive transfers';
-        entry.error = entry.blocked;
-        console.error(`Billing skipped for collaboration ${c.id} (${period}): ${entry.blocked}`);
-        blocked.push({ collaboration: c, reason: entry.blocked });
-        results.push(entry);
-        continue;
-      }
     }
 
     if (!(await db.claimInvoiceRun(env.DB, c.id, period))) {
@@ -2446,7 +2764,7 @@ async function runCollaborationBilling(env, today) {
     }
 
     try {
-      const stripe = stripeHelpers.getStripe(env);
+      const stripe = stripeOverride || stripeHelpers.getStripe(env);
       const invoice = await stripeHelpers.createCollaborationInvoice(stripe, {
         customerId: c.stripe_customer_id,
         physicianAccountId: c.stripe_account_id,
@@ -3138,7 +3456,9 @@ async function handleHideTotalsPreview(request, env, url) {
 // paying while the draft is being built -- are properties of the sequence, not of any
 // one call, and nothing but the whole handler exercises the sequence.
 export { emailDate, sendClientBillingEmail, sendCollaborationNoticeEmail,
-  sendPhysicianOnboardingEmail, buildPaymentNudge };
+  sendPhysicianOnboardingEmail, buildPaymentNudge,
+  groupDueCollaborations, combinedInvoicePlan, runCollaborationBilling,
+  whyNotCombinable, HOUSE_CLIENT_FEE_SHARE };
 
 export function compareReplacementDraft(draft, old, oldInvoiceId) {
   const problems = [];

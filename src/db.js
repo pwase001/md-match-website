@@ -21,6 +21,15 @@ export async function listClients(db) {
   return res.results;
 }
 
+// Whether this client's collaborations share one monthly invoice. Off for everyone
+// until asked for: see scripts/client-combine-invoices.sql.
+export async function setClientCombineInvoices(db, id, on) {
+  await db
+    .prepare("UPDATE clients SET combine_invoices = ? WHERE id = ?")
+    .bind(on ? 1 : 0, id)
+    .run();
+}
+
 export async function setClientStripeCustomerId(db, id, stripeCustomerId) {
   await db.prepare('UPDATE clients SET stripe_customer_id = ? WHERE id = ?').bind(stripeCustomerId, id).run();
 }
@@ -183,7 +192,8 @@ export async function listCollaborationsDueForInvoice(db, onDate) {
   const res = await db
     .prepare(
       `SELECT c.*, cl.full_name AS client_name, cl.email AS client_email,
-              cl.stripe_customer_id, p.full_name AS physician_name, p.stripe_account_id
+              cl.stripe_customer_id, cl.combine_invoices,
+              p.full_name AS physician_name, p.stripe_account_id
        FROM collaborations c
        JOIN clients cl ON cl.id = c.client_id
        JOIN physicians p ON p.id = c.physician_id
@@ -211,6 +221,20 @@ export async function claimInvoiceRun(db, collaborationId, period) {
     .bind(collaborationId, period)
     .run();
   return (res.meta?.changes ?? 0) > 0;
+}
+
+// Gives a claimed month back.
+//
+// Claiming a group of collaborations for a combined invoice is several inserts and
+// cannot be atomic, so a claim that fails part-way has to undo the ones already
+// taken -- otherwise a month sits claimed with no invoice behind it and that
+// collaboration silently stops billing. Only ever called before anything reaches
+// Stripe, which is why deleting the row is safe: there is no invoice to orphan.
+export async function releaseInvoiceRun(db, collaborationId, period) {
+  await db
+    .prepare('DELETE FROM invoice_runs WHERE collaboration_id = ? AND period = ? AND stripe_invoice_id IS NULL')
+    .bind(collaborationId, period)
+    .run();
 }
 
 export async function recordInvoiceRunResult(db, collaborationId, period, { invoiceId, error }) {
@@ -478,7 +502,7 @@ export async function listClaimedPeriods(db, collaborationId) {
 // invoices belonging to that client's other collaborations.
 export async function listCollaborationInvoiceIds(db, collaborationId) {
   const res = await db
-    .prepare(`SELECT stripe_invoice_id FROM invoice_runs
+    .prepare(`SELECT DISTINCT stripe_invoice_id FROM invoice_runs
                WHERE collaboration_id = ? AND stripe_invoice_id IS NOT NULL`)
     .bind(collaborationId)
     .all();
