@@ -1371,6 +1371,9 @@ async function handleAdminApi(request, env, url) {
       openInvoices: open.map((i) => ({
         id: i.id, number: i.number, amountCents: i.amount_remaining,
         dueOn: i.due_date ? new Date(i.due_date * 1000).toISOString().slice(0, 10) : null,
+        // Named here so the choice about unpaid invoices is made knowing that one of
+        // them is another collaboration's invoice as well, and will be left payable.
+        sharedWith: i.sharedWith || [],
       })),
     });
   }
@@ -1909,15 +1912,29 @@ async function handleCancelCollaboration(request, env) {
 // through Stripe; an app-billed collaboration's are the ones the app recorded when
 // it issued them, rather than the client's invoice list, which would also return
 // invoices from that client's other collaborations.
-async function findOpenInvoicesForCollaboration(env, collaboration) {
-  const stripe = stripeHelpers.getStripe(env);
+//
+// Each one carries sharedWith: the other collaborations billed on the same invoice,
+// empty for all but a combined one. "Belonging to" stops being the whole truth once
+// a client combines invoices -- the invoice is this collaboration's, and also the
+// other group members', so a caller that is about to void or rewrite it has to know
+// that before it does.
+async function findOpenInvoicesForCollaboration(env, collaboration, stripeOverride = null) {
+  const stripe = stripeOverride || stripeHelpers.getStripe(env);
   if (collaboration.billing_mode === 'app_invoice') {
     const ids = await db.listCollaborationInvoiceIds(env.DB, collaboration.id);
     const invoices = await Promise.all(ids.map((id) => stripeHelpers.retrieveInvoice(stripe, id)));
-    return invoices.filter((i) => i.status === 'open');
+    return Promise.all(invoices.filter((i) => i.status === 'open').map(async (invoice) => ({
+      ...invoice,
+      sharedWith: (await db.listCollaborationsOnInvoice(env.DB, invoice.id))
+        .filter((id) => id !== collaboration.id),
+    })));
   }
   if (!collaboration.stripe_subscription_id) return [];
-  return stripeHelpers.listOpenInvoicesForSubscription(stripe, collaboration.stripe_subscription_id);
+  // A subscription invoice can never be shared: only app invoices are combined, and
+  // a subscription's invoices belong to that one subscription. Annotated all the
+  // same so every caller can read sharedWith without checking the billing mode.
+  const open = await stripeHelpers.listOpenInvoicesForSubscription(stripe, collaboration.stripe_subscription_id);
+  return open.map((invoice) => ({ ...invoice, sharedWith: [] }));
 }
 
 // Stops a collaboration billing without ending it, for the ordinary case of an
@@ -1935,7 +1952,10 @@ async function findOpenInvoicesForCollaboration(env, collaboration) {
 // Voiding the unpaid invoices is asked rather than assumed. When service never
 // started they should go; when a month was genuinely served before the pause,
 // voiding forgives a real debt. Only the person pausing knows which it is.
-async function handlePauseCollaboration(request, env) {
+//
+// stripeOverride is the seam the tests use; the router calls this with two arguments
+// and gets the live client.
+export async function handlePauseCollaboration(request, env, stripeOverride = null) {
   try {
     const { collaborationId, voidOpenInvoices } = await request.json();
     const collaboration = await db.getCollaboration(env.DB, collaborationId);
@@ -1951,9 +1971,24 @@ async function handlePauseCollaboration(request, env) {
     // client's inbox, and it stays payable right up until it is voided.
     const voided = [];
     const failedToVoid = [];
+    const sharedNotVoided = [];
     if (voidOpenInvoices) {
-      const stripe = stripeHelpers.getStripe(env);
-      for (const invoice of await findOpenInvoicesForCollaboration(env, collaboration)) {
+      const stripe = stripeOverride || stripeHelpers.getStripe(env);
+      for (const invoice of await findOpenInvoicesForCollaboration(env, collaboration, stripe)) {
+        // A combined invoice also bills the other collaborations in its group.
+        // Voiding it to pause one of them would cancel their month too, while their
+        // invoice_runs rows still claim the period -- so the sweep would not re-bill
+        // it and the other physicians would simply go unpaid, silently. Reported
+        // instead: replacing the invoice with one for the remaining collaborations
+        // is a deliberate act, not something a pause should do on its own.
+        if (invoice.sharedWith?.length) {
+          sharedNotVoided.push({
+            number: invoice.number || invoice.id,
+            invoiceId: invoice.id,
+            collaborationIds: invoice.sharedWith,
+          });
+          continue;
+        }
         try {
           await stripeHelpers.voidInvoice(stripe, invoice.id);
           voided.push(invoice.number || invoice.id);
@@ -1969,13 +2004,13 @@ async function handlePauseCollaboration(request, env) {
 
     let subscriptionCancelled = false;
     if (collaboration.stripe_subscription_id) {
-      const stripe = stripeHelpers.getStripe(env);
+      const stripe = stripeOverride || stripeHelpers.getStripe(env);
       await stripeHelpers.cancelCollaborationSubscription(stripe, collaboration.stripe_subscription_id);
       subscriptionCancelled = true;
     }
 
     await db.pauseCollaboration(env.DB, collaboration.id);
-    return jsonResponse({ success: true, voided, failedToVoid, subscriptionCancelled });
+    return jsonResponse({ success: true, voided, failedToVoid, sharedNotVoided, subscriptionCancelled });
   } catch (err) {
     console.error('Pause collaboration error:', err);
     return jsonResponse({
@@ -2308,8 +2343,8 @@ function buildPaymentNudge(invoice, client) {
 // Finds invoices falling due tomorrow that nobody has paid, and drafts one
 // reminder each. Returns what it found whether or not it sent, so the admin page
 // can show the same list without claiming anything.
-async function findPaymentNudges(env, now) {
-  const stripe = stripeHelpers.getStripe(env);
+export async function findPaymentNudges(env, now, stripeOverride = null) {
+  const stripe = stripeOverride || stripeHelpers.getStripe(env);
   const tomorrow = easternDateString(new Date(now.getTime() + 86400000));
   const open = await stripeHelpers.listOpenInvoices(stripe);
 
@@ -3081,6 +3116,19 @@ async function inspectCatchupCandidate(env, stripe, collaboration, physician, in
       error: `Charge ${charge.id} already paid the physician — it is a destination charge, so nothing is owed`,
     };
   }
+  // A combined invoice is always a destination charge, so the check above has
+  // already refused it; this says why in the words that fit. It also guards the
+  // share worked out below, which reads one collaboration's rate against a total
+  // that covers the whole group.
+  const sharing = await db.listCollaborationsOnInvoice(env.DB, invoice.id);
+  if (sharing.length > 1) {
+    return {
+      ok: false,
+      error: `${invoice.number || invoiceId} is a combined invoice covering collaborations `
+        + `${sharing.join(', ')} — its charge carries one transfer for the group, so no share of `
+        + 'it is owed by hand',
+    };
+  }
 
   const logged = await db.findCatchupPayout(env.DB, {
     stripeInvoiceId: invoice.id, stripeChargeId: charge.id,
@@ -3192,7 +3240,9 @@ async function handleCatchupPreview(request, env, url) {
 
 // Sends one catch-up payout. Every check runs again here, against Stripe, before
 // any money moves.
-async function handleCatchupPayout(request, env) {
+// stripeOverride is the seam the tests use; the router calls this with two arguments
+// and gets the live client.
+export async function handleCatchupPayout(request, env, stripeOverride = null) {
   try {
     const { collaborationId, invoiceId, amountCents, description } = await request.json();
     if (!collaborationId || !invoiceId) {
@@ -3210,7 +3260,7 @@ async function handleCatchupPayout(request, env) {
       return jsonResponse({ success: false, error: 'This physician has no Stripe account' }, 400);
     }
 
-    const stripe = stripeHelpers.getStripe(env);
+    const stripe = stripeOverride || stripeHelpers.getStripe(env);
     if (!(await stripeHelpers.accountCanReceiveTransfers(stripe, physician.stripe_account_id))) {
       return jsonResponse({
         success: false,
@@ -3319,6 +3369,20 @@ async function inspectHideTotalsCandidate(env, stripe, collaboration, physician,
   }
   if (invoice.amount_paid > 0 || invoice.amount_remaining !== invoice.total) {
     return { ok: false, error: `Invoice ${invoice.number || invoiceId} has already been part paid` };
+  }
+  // A combined invoice bills every collaboration in its group, so its total is not
+  // this collaboration's rate and the share below is not the whole transfer. The
+  // checks further down would refuse it anyway -- it carries no application fee, and
+  // its total does not match one collaboration's rate -- but both of those read as
+  // something else being wrong. Refused by name instead.
+  const sharing = await db.listCollaborationsOnInvoice(env.DB, invoiceId);
+  if (sharing.length > 1) {
+    return {
+      ok: false,
+      error: `${invoice.number || invoiceId} is a combined invoice covering collaborations `
+        + `${sharing.join(', ')} — replacing it from one collaboration's figures would rewrite `
+        + 'the whole group\'s money',
+    };
   }
   if (!paymentIntent) {
     return { ok: false, error: `No PaymentIntent on invoice ${invoice.number || invoiceId}` };
@@ -3890,7 +3954,9 @@ function oneOffDescription(collaboration, physician, described, onDate) {
   return described.rate.promotional ? `${base}${suffix}, introductory rate` : `${base}${suffix}`;
 }
 
-async function handleOneOffInvoice(request, env) {
+// stripeOverride is the seam the tests use; the router calls this with two arguments
+// and gets the live client.
+export async function handleOneOffInvoice(request, env, stripeOverride = null) {
   try {
     const { collaborationId, amountCents, days, onDate: onDateRaw, description } = await request.json();
     const collaboration = collaborationId ? await db.getCollaboration(env.DB, collaborationId) : null;
@@ -3914,7 +3980,7 @@ async function handleOneOffInvoice(request, env) {
     }
 
     const directPay = !!collaboration.physician_paid_directly;
-    const stripe = stripeHelpers.getStripe(env);
+    const stripe = stripeOverride || stripeHelpers.getStripe(env);
     // The same gate the sweep now applies: never invoice a client for money that
     // cannot reach the physician it is owed to.
     if (!directPay && !(await stripeHelpers.accountCanReceiveTransfers(stripe, physician?.stripe_account_id))) {

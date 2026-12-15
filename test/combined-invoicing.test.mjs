@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   groupDueCollaborations, combinedInvoicePlan, runCollaborationBilling,
-  whyNotCombinable, HOUSE_CLIENT_FEE_SHARE,
+  whyNotCombinable, HOUSE_CLIENT_FEE_SHARE, handleOneOffInvoice,
 } from '../src/worker.js';
 import * as stripeHelpers from '../src/stripe-helpers.js';
 
@@ -409,4 +409,60 @@ test('the migration is additive and defaults to off', () => {
   const sql = readFileSync(join(ROOT, 'scripts', 'client-combine-invoices.sql'), 'utf8');
   assert.match(sql, /ALTER TABLE clients ADD COLUMN combine_invoices INTEGER NOT NULL DEFAULT 0/);
   assert.ok(!/DROP|DELETE|UPDATE/i.test(sql), 'a migration must not change existing rows');
+});
+
+// ---- A one-off alongside the group ----
+
+test("a one-off for Olabisi's December days leaves the January group intact", async () => {
+  // Her collaboration starts mid-December, so her first regular invoice is
+  // 2027-01-01 and the days before it go out as a one-off. The thing that must not
+  // happen: the one-off consuming 2027-01, or moving her next_invoice_date, either
+  // of which would drop her out of January's group and leave Lola billed alone.
+  const { sqlite, DB } = freshDb();
+  const stripe = stubStripe();
+
+  const request = new Request('https://md-match.com/admin/api/collaborations/one-off-invoice', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ collaborationId: 64, days: 12, onDate: '2026-12-20' }),
+  });
+  const { result: res } = await noMail(() => handleOneOffInvoice(request, env(DB), stripe));
+  const body = await res.json();
+  assert.equal(body.success, true, JSON.stringify(body));
+
+  // The period it claimed is a one-off key, not a month. 'oneoff-' can never equal
+  // a YYYY-MM, so neither December nor January is claimed by it.
+  assert.equal(body.period, 'oneoff-2026-12-20');
+  const claimed = sqlite.prepare('SELECT period FROM invoice_runs WHERE collaboration_id = 64').all()
+    .map((r) => r.period);
+  assert.deepEqual(claimed, ['oneoff-2026-12-20']);
+  assert.ok(!claimed.includes('2027-01'));
+  assert.ok(!claimed.includes('2026-12'));
+
+  // And the schedule has not moved.
+  assert.equal(sqlite.prepare('SELECT next_invoice_date FROM collaborations WHERE id = 64').get()
+    .next_invoice_date, '2027-01-01');
+
+  // So January still forms as a group of two, on one invoice. The same stub carries
+  // on from the one-off, so the two invoices get distinct ids as Stripe's would --
+  // a second stub would start counting again and hand back the same id twice.
+  const beforeJanuary = stripe.calls.invoices.length;
+  await noMail(() => runCollaborationBilling(env(DB), '2027-01-01', stripe));
+  const january = stripe.calls.invoices.slice(beforeJanuary);
+  assert.equal(january.length, 1, 'the group still forms');
+  assert.deepEqual(stripe.calls.items.filter((i) => i.invoice === january[0].id).map((i) => i.amount),
+    [40000, 32500, 399]);
+  assert.deepEqual(january[0].transfer_data, { destination: GRANESE, amount: 52500 });
+
+  // Three claims now: the one-off, and January against both collaborations.
+  const runs = sqlite.prepare('SELECT collaboration_id, period, stripe_invoice_id FROM invoice_runs ORDER BY collaboration_id, period').all();
+  assert.deepEqual(runs.map((r) => [r.collaboration_id, r.period]), [
+    [24, '2027-01'],
+    [64, '2027-01'],
+    [64, 'oneoff-2026-12-20'],
+  ]);
+  // The one-off is its own invoice; January's is shared.
+  const januaryIds = new Set(runs.filter((r) => r.period === '2027-01').map((r) => r.stripe_invoice_id));
+  assert.equal(januaryIds.size, 1);
+  assert.ok(!januaryIds.has(runs.find((r) => r.period.startsWith('oneoff-')).stripe_invoice_id));
 });

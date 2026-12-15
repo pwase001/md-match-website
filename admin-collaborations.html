@@ -987,11 +987,21 @@
 
     let voidOpenInvoices = false;
     if (open.length) {
-      const list = open.map((i) => `  • ${i.number} — ${money(i.amountCents)}${i.dueOn ? ` (due ${i.dueOn})` : ''}`).join('\n');
+      const list = open.map((i) => `  • ${i.number} — ${money(i.amountCents)}${i.dueOn ? ` (due ${i.dueOn})` : ''}`
+        + (i.sharedWith && i.sharedWith.length
+          ? ` — COMBINED, also bills collaboration ${i.sharedWith.join(', ')}`
+          : '')).join('\n');
+      // A combined invoice is listed but will not be cancelled whichever way this
+      // goes: cancelling it would cancel the other collaborations' month as well.
+      const shared = open.filter((i) => i.sharedWith && i.sharedWith.length);
       voidOpenInvoices = confirm(
         `This collaboration has ${open.length} unpaid invoice${open.length > 1 ? 's' : ''}:\n\n${list}\n\n`
         + 'OK — cancel them too (the service was never provided).\n'
         + 'Cancel — leave them payable (the month was worked and is still owed).\n\n'
+        + (shared.length
+          ? `The combined invoice${shared.length > 1 ? 's' : ''} above will be left payable either `
+            + 'way, because cancelling would also cancel the other collaborations billed on it.\n\n'
+          : '')
         + 'Either way, billing stops and no new invoices are created.');
     } else if (!confirm('Pause billing for this collaboration? No new invoices will be created until you resume it.')) {
       btn.disabled = false;
@@ -1011,9 +1021,15 @@
         const notes = [];
         if (data.voided.length) notes.push(`cancelled ${data.voided.join(', ')}`);
         if (data.subscriptionCancelled) notes.push('stopped the Stripe subscription');
+        const sharedLeft = data.sharedNotVoided || [];
         alert(`Billing paused${notes.length ? ` — ${notes.join(' and ')}` : ''}.`
           + (data.failedToVoid.length
             ? `\n\nSTILL OPEN and needs voiding by hand in Stripe: ${data.failedToVoid.join(', ')}`
+            : '')
+          + (sharedLeft.length
+            ? `\n\nLEFT PAYABLE because ${sharedLeft.length > 1 ? 'they are' : 'it is'} combined with `
+              + `another collaboration: ${sharedLeft.map((s) => `${s.number} (also collaboration ${s.collaborationIds.join(', ')})`).join(', ')}.`
+              + '\nCancelling it would cancel their month too. Replace it by hand if the amount needs to change.'
             : '')
           + '\n\nPress Resume on this row when they start seeing patients.');
         loadData();

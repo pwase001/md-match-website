@@ -509,6 +509,21 @@ export async function listCollaborationInvoiceIds(db, collaborationId) {
   return res.results.map((r) => r.stripe_invoice_id);
 }
 
+// Every collaboration recorded against one Stripe invoice, ascending. Normally one;
+// a combined invoice carries a line for each collaboration in its group and so has
+// a claim row for each of them, all pointing at the same invoice id. Anything that
+// reads an invoice back and then acts on it -- voiding it, replacing it, paying a
+// share of it -- has to ask this before it treats the invoice as one
+// collaboration's, because the money on it belongs to several.
+export async function listCollaborationsOnInvoice(db, invoiceId) {
+  const res = await db
+    .prepare(`SELECT DISTINCT collaboration_id FROM invoice_runs
+               WHERE stripe_invoice_id = ? ORDER BY collaboration_id`)
+    .bind(invoiceId)
+    .all();
+  return res.results.map((r) => r.collaboration_id);
+}
+
 // The dates that say when a collaboration starts and when its promotional rate
 // ends, moved together with the day of the month it bills on.
 //
