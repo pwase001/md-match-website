@@ -760,12 +760,14 @@
 
 <script>
   const STATES = [
-    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
+    'AL','AK','AZ','AR','CA','CO','CT','DC','DE','FL','GA',
     'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
     'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
     'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
     'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY'
   ];
+
+  const STATE_LABELS = { DC: 'Washington, D.C.' };
 
   function buildPills() {
     const container = document.getElementById('stateGrid');
@@ -779,7 +781,7 @@
       input.addEventListener('change', updateCount);
       const label = document.createElement('label');
       label.htmlFor = id;
-      label.textContent = st;
+      label.textContent = STATE_LABELS[st] || st;
       container.appendChild(input);
       container.appendChild(label);
     });
