@@ -1,0 +1,19 @@
+-- What a direct-pay invoice calls its single line.
+--
+-- A collaboration the platform does not pay the physician for bills one line, and
+-- that line has to say why no physician appears on it. The wording it has always
+-- carried answers that for an NP collaboration under Ohio's ORC 4723.481(C)(2)(n):
+-- the collaborating physician is paid directly by the client's own practice.
+--
+-- A medical director placement billed to a third party is direct-pay by the same
+-- mechanism and nothing like it in substance -- MedGrid is not a practice, is not
+-- in Ohio, and is not the physician's employer -- so an invoice reading "Ohio
+-- collaboration" would be wrong in every particular.
+--
+-- NULL rather than a default, so every row that exists keeps the wording it has:
+-- collaborations 47, 48, 49 and 70 are Ohio collaborations and should go on reading
+-- as such. Only a row given a label of its own departs from it.
+--
+-- Read only where physician_paid_directly is 1; a label on any other row describes
+-- a line that is never built from it.
+ALTER TABLE collaborations ADD COLUMN invoice_line_label TEXT;
