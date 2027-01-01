@@ -2587,6 +2587,23 @@ function physicianShareCents(collaboration, invoiceAmountCents, invoiceDate) {
 const PLATFORM_FEE_ONLY_DESCRIPTION =
   'MD-Match platform fee — Ohio collaboration (collaborating physician paid directly by your practice)';
 
+// That wording answers the question for an NP collaboration under ORC
+// 4723.481(C)(2)(n), where the client's own practice pays the physician. It is not
+// the only arrangement the platform bills its fee alone for: a medical director
+// placement is direct-pay by the same mechanism and nothing like it in substance --
+// the party being invoiced is not a practice, need not be in Ohio, and does not
+// employ the physician -- so an invoice reading "Ohio collaboration" would be wrong
+// in every particular.
+//
+// invoice_line_label is how such a row says what it is. It is null on every
+// collaboration that existed when the column was added, so all of them go on
+// reading exactly as before; only a row given a label of its own departs from it.
+// Read here rather than at the two call sites so the fallback cannot be forgotten
+// at one of them.
+function platformFeeLineFor(collaboration) {
+  return collaboration.invoice_line_label || PLATFORM_FEE_ONLY_DESCRIPTION;
+}
+
 // Whether this collaboration can be billed right now, or what is holding it up.
 //
 // Pulled out of the sweep because a combined invoice has to answer it for every
@@ -2809,7 +2826,7 @@ async function runCollaborationBilling(env, today, stripeOverride = null) {
         processingFeeCents: rate.processingFeeCents,
         physicianPaidDirectly: directPay,
         description: directPay
-          ? PLATFORM_FEE_ONLY_DESCRIPTION
+          ? platformFeeLineFor(c)
           : (rate.promotional
             ? `Collaboration services — ${c.physician_name} (introductory rate)`
             : `Collaboration services — ${c.physician_name}`),
@@ -3946,7 +3963,7 @@ function oneOffPeriodKey(onDate) {
 }
 
 function oneOffDescription(collaboration, physician, described, onDate) {
-  if (collaboration.physician_paid_directly) return PLATFORM_FEE_ONLY_DESCRIPTION;
+  if (collaboration.physician_paid_directly) return platformFeeLineFor(collaboration);
   const base = `Collaboration services — ${physician?.full_name || 'physician'}`;
   const suffix = described.days != null
     ? ` (${onDate}, prorated ${described.days}/${described.daysInMonth})`
